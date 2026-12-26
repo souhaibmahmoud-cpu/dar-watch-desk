@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>DAR Watch Desk</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#14202b">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <button class="ghost" data-go="list">DAR Watch Desk</button>
+  <span id="net"></span>
+  <nav>
+    <button data-go="list">Watches</button>
+    <button data-go="export">Export</button>
+    <button data-go="settings">Settings</button>
+    <button class="primary" data-act="new">+ Bought a watch</button>
+  </nav>
+</header>
+<main id="main"></main>
+<div id="toast" role="status"></div>
+<script src="lib.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
