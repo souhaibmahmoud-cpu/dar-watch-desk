@@ -1,6 +1,7 @@
 'use strict';
 const STAGES = ['Bought', 'Inspecting', 'Ready to list', 'Listed', 'Sold'];
 const CHECKS = ['Glass / crystal', 'Case', 'Bezel', 'Dial and hands', 'Crown and pushers', 'Strap / bracelet', 'Clasp', 'Keeping time', 'Date / functions', 'Battery / power reserve', 'Authenticity check'];
+const CHANNELS = ['', 'Website', 'Instagram', 'WhatsApp', 'Marketplace', 'In person', 'Trade', 'Other'];
 const RESULTS = ['', 'Good', 'Light wear', 'Marked', 'Faulty', 'Not applicable'];
 const GRADES = ['', 'Brand new', 'Like new', 'Excellent', 'Very good', 'Good', 'Fair', 'For parts or repair'];
 const SPECS = [['brand', 'Brand'], ['model', 'Model / collection'], ['reference', 'Reference'], ['serial', 'Serial (private)'], ['barcode', 'Barcode'],
@@ -8,7 +9,7 @@ const SPECS = [['brand', 'Brand'], ['model', 'Model / collection'], ['reference'
   ['dial', 'Dial colour'], ['band', 'Strap / bracelet'], ['crystal', 'Glass'], ['water', 'Water resistance'], ['year', 'Year'], ['gender', 'For', ['', 'Men', 'Women', 'Unisex']]];
 const DEFAULTS = { id: 'settings', fx: { AED: 1, USD: 3.6725, HKD: 0.4708, EUR: 0, GBP: 0, CHF: 0, JPY: 0 }, vat: 0.05, target: 0.45, floor: 0.15, syncUrl: '', syncKey: '', seq: 0, aiKey: '', aiModel: 'gemini-3.5-flash-lite', aiSearch: true };
 
-let watches = [], settings, view = { name: 'list', stage: 'All', q: '', tab: 'buy' }, urls = [];
+let watches = [], settings, view = { name: 'list', stage: 'All', q: '', tab: 'buy', period: 'all' }, urls = [];
 const $ = s => document.querySelector(s);
 const esc = xml;
 const num = v => Number(v) || 0;
@@ -19,13 +20,27 @@ const toast = m => { const t = $('#toast'); t.textContent = m; t.style.display =
 
 /* Costing: same rules as the accounts workbook */
 function cost(w) {
-  const b = w.buy, rate = settings.fx[b.currency] || 0, price = num(b.price);
+  const b = w.buy, rate = (w.stage === 'Sold' && w.sale?.rate) || settings.fx[b.currency] || 0, price = num(b.price);
   if (!price || !rate) return null;
   return price * rate * (1 + num(b.premium) / 100) + num(b.shipping) + num(b.customs) + num(b.service) + num(b.other);
 }
 const margin = w => { const c = cost(w), net = num(w.list.price) / (1 + settings.vat); return c == null || !net ? null : (net - c) / net; };
 const suggested = w => { const c = cost(w); return c == null ? null : Math.ceil(c * (1 + settings.vat) / (1 - settings.target) / 10) * 10; };
 const listingPhotos = w => w.photos.filter(p => p.kind !== 'ref');
+
+/* Sales: profit is the sale price without VAT, less landed cost and selling fees */
+function profit(w) {
+  const c = cost(w), price = num(w.sale?.price);
+  return c == null || !price ? null : price / (1 + (w.sale.vat ?? settings.vat)) - c - num(w.sale.fees);
+}
+const daysBetween = (from, to) => from && to ? Math.max(0, Math.round((Date.parse(to) - Date.parse(from)) / 864e5)) : null;
+function freeze(w) { // fix the rate and VAT on the day it is sold, release them if it comes back
+  if (w.stage !== 'Sold') { if (w.sale) { delete w.sale.rate; delete w.sale.vat; } return; }
+  w.sale ||= {};
+  w.sale.rate ||= settings.fx[w.buy.currency] || 0;
+  w.sale.vat ??= settings.vat;
+}
+const needsRate = w => num(w.buy.price) && !(w.stage === 'Sold' && w.sale?.rate) && !settings.fx[w.buy.currency] ? w.buy.currency : '';
 
 function missing(w) { // what stops this watch being listed
   const m = [];
@@ -45,7 +60,7 @@ function blank() {
   const n = 1 + watches.reduce((a, w) => Math.max(a, num((w.sku.match(/^W(\d+)/) || [])[1])), 0);
   return { id: uid(), sku: 'W' + String(n).padStart(4, '0') + '-' + Math.random().toString(36).slice(2, 4).toUpperCase(), stage: 'Bought', created: Date.now(), updatedAt: Date.now(), dirty: 1,
     buy: { date: today(), source: '', currency: 'AED', price: '', premium: '', shipping: '', customs: '', service: '', other: '' },
-    specs: {}, inspect: { grade: '', box: false, papers: false, checks: {}, notes: '' },
+    sale: {}, specs: {}, inspect: { grade: '', box: false, papers: false, checks: {}, notes: '' },
     list: { title: '', description: '', price: '', category: '', webadorId: '' }, photos: [] };
 }
 async function save(w) { w.updatedAt = Date.now(); w.dirty = 1; await DB.put('watches', w); syncSoon(); }
@@ -82,6 +97,7 @@ async function render() {
   if (view.name === 'watch' && current()) return renderWatch(m, current());
   if (view.name === 'settings') return renderSettings(m);
   if (view.name === 'export') return renderExport(m);
+  if (view.name === 'overview') return renderOverview(m);
   const q = view.q.toLowerCase();
   const shown = watches.filter(w => (view.stage === 'All' || w.stage === view.stage) && (!q || [w.sku, w.specs.brand, w.specs.model, w.specs.reference, w.list.title].join(' ').toLowerCase().includes(q)));
   const items = await Promise.all(shown.slice(0, 100).map(async w => {
@@ -89,6 +105,7 @@ async function render() {
     return `<button class="item" data-open="${w.id}">${img ? `<img src="${img}" alt="">` : '<span class="ph"></span>'}
       <span style="flex:1"><b>${esc(w.list.title || [w.specs.brand, w.specs.model].filter(Boolean).join(' ') || 'New watch')}</b>
       <span class="mute">${esc(w.sku)} · cost ${money(cost(w))} · price ${w.list.price ? money(num(w.list.price)) : '–'}</span>
+      ${w.stage === 'Sold' && profit(w) == null ? '<br><span class="bad">Needs: sale price or cost</span>' : ''}
       ${w.stage !== 'Sold' && w.stage !== 'Listed' && miss.length ? `<br><span class="mute">Needs: ${miss.slice(0, 3).join(', ')}${miss.length > 3 ? '…' : ''}</span>` : ''}</span>
       <span class="tag">${w.stage}</span></button>`;
   }));
@@ -99,7 +116,7 @@ async function render() {
 }
 
 async function renderWatch(m, w) {
-  const tab = view.tab, miss = missing(w), mg = margin(w);
+  const tab = view.tab;
   let body = '';
   if (tab === 'buy') body = `<div class="card"><h3>Purchase</h3><div class="grid">
     ${field('buy.date', 'Date bought', w.buy.date, 'date')}${field('buy.source', 'Bought from', w.buy.source)}
@@ -132,23 +149,98 @@ async function renderWatch(m, w) {
       <label style="margin-top:10px">Title<input data-f="list.title" value="${esc(w.list.title)}"></label>
       <label style="margin-top:10px">Description<textarea data-f="list.description" style="min-height:260px">${esc(w.list.description)}</textarea></label>
       <div class="grid" style="margin-top:10px">${field('list.price', 'Selling price (AED, incl. VAT)', w.list.price, 'number')}${field('list.category', 'Website category', w.list.category)}${field('list.webadorId', 'Webador ID (after listing)', w.list.webadorId)}</div>
-      ${suggested(w) ? `<p>Suggested for your target margin: <button data-act="useprice">${money(suggested(w))}</button></p>` : ''}</div>`;
+      <div id="suggest">${suggestHtml(w)}</div></div>`;
   }
-  m.innerHTML = `<div class="row"><h2 style="margin-right:auto">${esc(w.sku)} ${esc(w.specs.brand || '')} ${esc(w.specs.model || '')}</h2>
+  if (tab === 'sale') {
+    const s = w.sale || {};
+    body = `<div class="card"><h3>Sale</h3>${w.stage !== 'Sold' ? '<p class="mute">Entering a sale price marks this watch as Sold.</p>' : ''}<div class="grid">
+    ${field('sale.price', 'Sold for (AED, incl. VAT)', s.price, 'number')}${field('sale.date', 'Date sold', s.date, 'date')}
+    ${field('sale.channel', 'Sold through', s.channel, 'text', CHANNELS)}${field('sale.fees', 'Selling fees (AED)', s.fees, 'number')}</div></div>`;
+  }
+  m.innerHTML = `<div class="row"><h2 style="margin-right:auto" id="heading">${headingHtml(w)}</h2>
       <select data-f="stage" style="width:auto" aria-label="Stage">${STAGES.map(s => `<option ${s === w.stage ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
-    <div class="card">Cost <b>${money(cost(w))}</b> · Price <b>${w.list.price ? money(num(w.list.price)) : '–'}</b> · Margin <b class="${mg != null && mg < settings.floor ? 'bad' : ''}">${mg == null ? '–' : Math.round(mg * 100) + '%'}</b>
-      ${mg != null && mg < settings.floor ? '<span class="bad"> below your floor</span>' : ''}<br>
-      ${miss.length ? `<span class="mute">Before listing: ${miss.join(', ')}</span>` : '<span class="ok">Ready to list.</span>'}</div>
-    <div class="chips">${[['buy', '1. Buy'], ['specs', '2. Specs'], ['inspect', '3. Inspect'], ['listing', '4. Listing']].map(([k, l]) => `<button data-tab="${k}" class="${tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="card" id="status">${statusHtml(w)}</div>
+    <div class="chips">${[['buy', '1. Buy'], ['specs', '2. Specs'], ['inspect', '3. Inspect'], ['listing', '4. Listing'], ['sale', '5. Sale']].map(([k, l]) => `<button data-tab="${k}" class="${tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     ${body}<button class="bad" data-act="delete">Delete this watch</button>`;
+}
+const headingHtml = w => `${esc(w.sku)} ${esc(w.specs.brand || '')} ${esc(w.specs.model || '')}`;
+const suggestHtml = w => suggested(w) ? `<p>Suggested for your target margin: <button data-act="useprice">${money(suggested(w))}</button></p>` : '';
+function statusHtml(w) {
+  const rate = needsRate(w);
+  const askRate = rate ? `<br><label class="bad">Cost needs an exchange rate: 1 ${esc(rate)} in AED<input data-f="s.fx.${esc(rate)}" type="number" step="any" inputmode="decimal"></label>` : '';
+  if (w.stage === 'Sold') {
+    const p = profit(w), days = daysBetween(w.buy.date, w.sale?.date);
+    return `Cost <b>${money(cost(w))}</b> · Sold <b>${num(w.sale?.price) ? money(num(w.sale.price)) : '–'}</b> · Profit <b class="${p != null && p < 0 ? 'bad' : 'ok'}">${money(p)}</b>${days == null ? '' : ` · ${days} days to sell`}
+      ${num(w.sale?.price) ? '' : '<br><span class="bad">Add the sale price on the Sale tab.</span>'}${askRate}`;
+  }
+  const miss = missing(w), mg = margin(w), low = mg != null && mg < settings.floor;
+  return `Cost <b>${money(cost(w))}</b> · Price <b>${w.list.price ? money(num(w.list.price)) : '–'}</b> · Margin <b class="${low ? 'bad' : ''}">${mg == null ? '–' : Math.round(mg * 100) + '%'}</b>
+    ${low ? '<span class="bad"> below your floor</span>' : ''}<br>
+    ${miss.length ? `<span class="${['Ready to list', 'Listed'].includes(w.stage) ? 'bad' : 'mute'}">Before listing: ${miss.join(', ')}</span>` : '<span class="ok">Ready to list.</span>'}${askRate}`;
+}
+/* Redraw only the figures, so typing and tabbing between fields is not interrupted */
+function refresh(w) {
+  $('#status').innerHTML = statusHtml(w); $('#heading').innerHTML = headingHtml(w);
+  if ($('#suggest')) $('#suggest').innerHTML = suggestHtml(w);
+  $('[data-f="stage"]').value = w.stage;
+}
+
+/* Overview: money tied up in stock, and what sales have earned */
+const AGES = [[30, '0–30 days'], [60, '31–60 days'], [90, '61–90 days'], [Infinity, 'Over 90 days']];
+const sum = (list, fn) => list.reduce((a, x) => a + (fn(x) || 0), 0);
+const table = (head, rows) => `<div class="scroll"><table><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table></div>`;
+function totals(list) { // only sales with both a price and a cost count towards money figures
+  const done = list.filter(w => profit(w) != null);
+  const net = sum(done, w => num(w.sale.price) / (1 + (w.sale.vat ?? settings.vat))), gain = sum(done, profit);
+  const days = done.map(w => daysBetween(w.buy.date, w.sale.date)).filter(d => d != null);
+  return { n: done.length, revenue: sum(done, w => num(w.sale.price)), gain, margin: net ? Math.round(gain / net * 100) + '%' : '–', days: days.length ? Math.round(sum(days, d => d) / days.length) : '–' };
+}
+function grouped(list, keyOf) {
+  const groups = new Map();
+  for (const w of list) {
+    const label = (keyOf(w) || '').trim() || 'Not recorded', key = label.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { label, list: [] });
+    groups.get(key).list.push(w);
+  }
+  return [...groups.values()].map(g => ({ label: g.label, ...totals(g.list) })).filter(g => g.n).sort((a, b) => b.gain - a.gain)
+    .map(g => [esc(g.label), g.n, money(g.gain), g.margin, g.days]);
+}
+function renderOverview(m) {
+  const stock = watches.filter(w => w.stage !== 'Sold'), noCost = stock.filter(w => cost(w) == null).length;
+  const age = w => daysBetween(w.buy.date, today()) ?? 0;
+  const ages = AGES.map(([max, label], i) => { const l = stock.filter(w => age(w) <= max && age(w) > (i ? AGES[i - 1][0] : -1)); return [label, l.length, money(sum(l, cost))]; });
+  const oldest = [...stock].sort((a, b) => age(b) - age(a)).slice(0, 5);
+  const from = view.period === 'month' ? today().slice(0, 7) : view.period === 'year' ? today().slice(0, 4) : '';
+  const sold = watches.filter(w => w.stage === 'Sold' && (w.sale?.date || '').startsWith(from)), t = totals(sold);
+  const undated = watches.filter(w => w.stage === 'Sold' && !w.sale?.date).length;
+  const gaps = sold.length - t.n + (from ? undated : 0);
+  const head = ['', 'Sold', 'Profit', 'Margin', 'Avg days'];
+  m.innerHTML = `<h2>Stock</h2>
+    <div class="stats"><div class="card"><span class="mute">Watches in stock</span><b>${stock.length}</b></div>
+      <div class="card"><span class="mute">Money tied up</span><b>${money(sum(stock, cost))}</b></div></div>
+    ${noCost ? `<p class="bad">${noCost} watch(es) in stock have no cost yet and are not in the money figures.</p>` : ''}
+    <div class="card"><h3>Age since purchase</h3>${table(['Age', 'Watches', 'Cost'], ages)}</div>
+    ${oldest.length ? `<div class="card"><h3>Oldest in stock</h3>${oldest.map(w => `<button class="item" data-open="${esc(w.id)}"><span style="flex:1"><b>${headingHtml(w)}</b><span class="mute">${age(w)} days · cost ${money(cost(w))}</span></span><span class="tag">${w.stage}</span></button>`).join('')}</div>` : ''}
+    <h2>Sales</h2>
+    <div class="chips">${[['month', 'This month'], ['year', 'This year'], ['all', 'All time']].map(([k, l]) => `<button data-period="${k}" class="${view.period === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="stats"><div class="card"><span class="mute">Sold</span><b>${t.n}</b></div>
+      <div class="card"><span class="mute">Revenue (incl. VAT)</span><b>${money(t.revenue)}</b></div>
+      <div class="card"><span class="mute">Profit</span><b class="${t.gain < 0 ? 'bad' : ''}">${money(t.gain)}</b></div>
+      <div class="card"><span class="mute">Margin</span><b>${t.margin}</b></div>
+      <div class="card"><span class="mute">Average days to sell</span><b>${t.days}</b></div></div>
+    ${gaps ? `<p class="bad">${gaps} sold watch(es) are missing a sale price, date or cost and are not counted. <button data-act="showsold">Show sold watches</button></p>` : ''}
+    ${t.n ? `<div class="card"><h3>By where you bought</h3>${table(head, grouped(sold, w => w.buy.source))}</div>
+    <div class="card"><h3>By where you sold</h3>${table(head, grouped(sold, w => w.sale.channel))}</div>` : ''}`;
 }
 async function photoFigure(p) { return `<figure><img src="${await thumb(p)}" alt="watch photo"><button data-rm="${p.id}">Remove</button></figure>`; }
 
 function renderExport(m) {
-  const ready = watches.filter(w => w.stage === 'Ready to list');
+  const marked = watches.filter(w => w.stage === 'Ready to list'), ready = marked.filter(w => !missing(w).length), held = marked.filter(w => missing(w).length);
   const lookup = watches.filter(w => w.photos.some(p => p.kind === 'ref') || (w.specs.reference && !w.specs.movement));
   m.innerHTML = `<div class="card"><h3>Website listing sheet</h3><p>${ready.length} watch(es) are <b>Ready to list</b>. One click gives a zip with the Excel sheet and the photos.</p>
+    ${held.length ? `<p class="bad">Left out until fixed:<br>${held.map(w => `${esc(w.sku)}: ${missing(w).join(', ')}`).join('<br>')}</p>` : ''}
     <div class="row"><button class="primary" data-act="export">Export listing sheet</button><button data-act="listed">Mark these as Listed</button></div></div>
+    <div class="card"><h3>Sales sheet</h3><p>Every sold watch with cost, price, fees and profit.</p><button data-act="sales">Export sales</button></div>
     <div class="card"><h3>Specs help from Claude</h3><p>${lookup.length} watch(es) have a scan photo or a reference without specs.</p>
     <div class="row"><button data-act="ask">Download request for Claude</button><label class="btn">Load Claude's answer<input type="file" accept=".json" data-file="answer" hidden></label></div></div>`;
 }
@@ -191,8 +283,8 @@ const fromData = async d => (await fetch(d)).blob();
 const bytes = async blob => new Uint8Array(await blob.arrayBuffer());
 
 async function exportSheet() {
-  const ready = watches.filter(w => w.stage === 'Ready to list');
-  if (!ready.length) return toast('No watch is marked Ready to list.');
+  const ready = watches.filter(w => w.stage === 'Ready to list' && !missing(w).length);
+  if (!ready.length) return toast('No complete watch is marked Ready to list.');
   const rows = [['SKU', 'Product name', 'Description', 'Price AED', 'Stock', 'Category', 'Condition', ...SPECS.filter(([k]) => k !== 'serial').map(s => s[1]), 'Box', 'Papers', 'Photos']];
   const files = [];
   for (const w of ready) {
@@ -207,6 +299,15 @@ async function exportSheet() {
   files.unshift({ name: `DAR-listings-${today()}.xlsx`, data: await bytes(xlsx(rows)) });
   download(zip(files), `DAR-listings-${today()}.zip`);
   toast(`${ready.length} watch(es) exported.`);
+}
+function exportSales() {
+  const sold = watches.filter(w => w.stage === 'Sold');
+  if (!sold.length) return toast('No watch is marked Sold.');
+  const round = v => v == null ? '' : Math.round(v * 100) / 100;
+  const rows = [['SKU', 'Brand', 'Model', 'Reference', 'Date bought', 'Bought from', 'Date sold', 'Sold through', 'Days to sell', 'Cost AED', 'Sold AED incl. VAT', 'Fees AED', 'Profit AED']];
+  for (const w of sold) rows.push([w.sku, w.specs.brand, w.specs.model, w.specs.reference, w.buy.date, w.buy.source, w.sale?.date, w.sale?.channel,
+    daysBetween(w.buy.date, w.sale?.date) ?? '', round(cost(w)), num(w.sale?.price) || '', num(w.sale?.fees), round(profit(w))]);
+  download(xlsx(rows, 'Sales'), `DAR-sales-${today()}.xlsx`);
 }
 async function askClaude() {
   const list = watches.filter(w => w.photos.some(p => p.kind === 'ref') || (w.specs.reference && !w.specs.movement));
@@ -301,12 +402,15 @@ async function sync(loud) {
 
 /* Events */
 document.addEventListener('click', async e => {
-  const b = e.target.closest('[data-go],[data-open],[data-tab],[data-stage],[data-act],[data-rm]'); if (!b) return;
+  const b = e.target.closest('[data-go],[data-open],[data-tab],[data-stage],[data-period],[data-act],[data-rm]'); if (!b) return;
   const d = b.dataset, w = current();
   if (d.go) view.name = d.go;
   else if (d.open) Object.assign(view, { name: 'watch', id: d.open, tab: 'buy' });
   else if (d.tab) view.tab = d.tab;
   else if (d.stage) view.stage = d.stage;
+  else if (d.period) view.period = d.period;
+  else if (d.act === 'showsold') Object.assign(view, { name: 'list', stage: 'Sold', q: '' });
+  else if (d.act === 'sales') return exportSales();
   else if (d.rm) { w.photos = w.photos.filter(p => p.id !== d.rm); await save(w); }
   else if (d.act === 'new') { const n = blank(); await save(n); await reload(); Object.assign(view, { name: 'watch', id: n.id, tab: 'buy' }); }
   else if (d.act === 'delete') { if (!confirm(`Delete ${w.sku}?`)) return; w.deleted = true; await save(w); await reload(); view.name = 'list'; }
@@ -325,7 +429,7 @@ document.addEventListener('click', async e => {
   else if (d.act === 'ask') return askClaude();
   else if (d.act === 'backup') return backup();
   else if (d.act === 'sync') return sync(true);
-  else if (d.act === 'listed') { const r = watches.filter(x => x.stage === 'Ready to list'); if (!r.length || !confirm(`Mark ${r.length} watch(es) as Listed?`)) return; for (const x of r) { x.stage = 'Listed'; await save(x); } }
+  else if (d.act === 'listed') { const r = watches.filter(x => x.stage === 'Ready to list' && !missing(x).length); if (!r.length || !confirm(`Mark ${r.length} watch(es) as Listed?`)) return; for (const x of r) { x.stage = 'Listed'; await save(x); } }
   render();
 });
 document.addEventListener('change', async e => {
@@ -340,15 +444,24 @@ document.addEventListener('change', async e => {
     if (k.startsWith('fx.')) settings.fx[k.slice(3)] = num(value);
     else settings[k] = ['vat', 'target', 'floor'].includes(k) ? num(value) : typeof value === 'string' ? value.trim() : value;
     if (k === 'syncUrl' || k === 'syncKey') settings.seq = 0;
-    return DB.put('meta', settings);
+    await DB.put('meta', settings);
+    if (view.name === 'watch' && w) { freeze(w); if (w.stage === 'Sold') await save(w); refresh(w); }
+    return;
   }
   if (path === 'stage') {
     if ((value === 'Ready to list' || value === 'Listed') && missing(w).length) { toast('Cannot list yet. Missing: ' + missing(w).join(', ')); return render(); }
+    if (value === 'Sold') { view.tab = 'sale'; (w.sale ||= {}).date ||= today(); }
     w.stage = value;
-  } else { const [a, b] = path.split('.'); w[a][b] = value; }
+  } else {
+    const [a, b] = path.split('.'); (w[a] ||= {})[b] = value;
+    if (path === 'buy.currency' && w.sale) delete w.sale.rate;
+    if (path === 'sale.price' && num(value) && w.stage !== 'Sold') { w.stage = 'Sold'; w.sale.date ||= today(); }
+  }
+  freeze(w);
   await save(w);
-  // Keep typing smooth: only redraw when a figure on screen depends on the change
-  if (/^(buy\.|list\.price|stage)/.test(path)) setTimeout(render, 0);
+  if (path === 'stage') return render();
+  if (path === 'sale.price' && w.sale.date) $('[data-f="sale.date"]').value = w.sale.date;
+  refresh(w);
 });
 document.addEventListener('input', e => { if (e.target.id === 'q') { view.q = e.target.value; clearTimeout(render.t); render.t = setTimeout(async () => { await render(); const q = $('#q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); } });
 
